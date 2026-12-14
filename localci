@@ -1,0 +1,480 @@
+#!/usr/bin/env bash
+# localci: run a project's CI on your own machine, in Podman containers (and, if you want, in a
+# Windows VM). Free, no minutes, no storage quota, no account.
+#
+# A project's pipeline is the folder .localci/ in its repo: one script per stage.
+#   NN-name.sh   runs in a container (or on the host, see "runner" below)
+#   NN-name.ps1  runs in the Windows VM
+# Stages with the same NN run in parallel; groups run in NN order and stop at the first failure.
+# Every stage starts from a clean copy of your working tree (tracked + untracked, not ignored files).
+# Stages hand files to later stages through $LOCALCI_ARTIFACTS (/artifacts in containers).
+#
+# Settings in a stage's header comments:
+#   # localci.runner: container | host      (default: container; .ps1 files always run on Windows)
+#   # localci.image: docker.io/library/node:22-bookworm
+#   # localci.containerfile: linux.Containerfile   (built from .localci/, cached until it changes)
+#   # localci.devices: /dev/kvm /dev/fuse   (extra devices for the container)
+#   # localci.timeout: 30m                  (default 60m)
+
+set -uo pipefail
+
+VERSION=1.0.0
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+HOME_DIR=$(dirname "$SELF")
+DATA=${LOCALCI_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/localci}
+WIN_DIR=$DATA/windows
+WIN_NAME=localci-windows
+WIN_SSH_PORT=${LOCALCI_WINDOWS_SSH_PORT:-2222}
+WIN_VIEW_PORT=${LOCALCI_WINDOWS_VIEW_PORT:-8006}
+CACHE_VOLUME=localci-cache
+DEFAULT_IMAGE=docker.io/library/debian:bookworm
+
+if [ -t 1 ]; then
+  B=$'\e[1m' D=$'\e[2m' R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' C=$'\e[36m' N=$'\e[0m'
+else
+  B='' D='' R='' G='' Y='' C='' N=''
+fi
+say() { printf '%s\n' "$*"; }
+info() { printf '%s==>%s %s\n' "$C" "$N" "$*"; }
+warn() { printf '%swarning:%s %s\n' "$Y" "$N" "$*" >&2; }
+die() { printf '%serror:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "$1 is not installed. Run the localci installer again: curl -fsSL https://raw.githubusercontent.com/GiovMaggi/localci/main/install.sh | bash"; }
+fmt_time() { local s=$1; if ((s >= 60)); then printf '%dm%02ds' $((s / 60)) $((s % 60)); else printf '%ds' "$s"; fi; }
+to_seconds() { # 90s, 30m, 2h, 600
+  local v=$1
+  case $v in *h) echo $((${v%h} * 3600)) ;; *m) echo $((${v%m} * 60)) ;; *s) echo "${v%s}" ;; *) echo "$v" ;; esac
+}
+
+repo_root() { git rev-parse --show-toplevel 2>/dev/null || die "not inside a git repository"; }
+
+# A stage's setting from its header comments: header <file> <key>
+header() { sed -n "s/^[#] *localci\.$2: *//p" "$1" | head -1 | sed 's/[[:space:]]*$//'; }
+
+usage() {
+  cat <<EOF
+${B}localci $VERSION${N}: CI on your own machine (Podman containers + optional Windows VM)
+
+${B}In a project${N}
+  localci init [node|generic]   create .localci/ with an example pipeline
+  localci run [stage...]        run the pipeline (or only stages whose name contains a word)
+      -v, --verbose             stream every stage's output (stages then run one at a time)
+      -k, --keep-going          run every group even after a failure
+      --require-windows         fail instead of skipping .ps1 stages when there is no Windows VM
+  localci list                  show the stages and how they run
+  localci logs [stage]          show the latest run's logs
+  localci hook install|remove   run the pipeline before every git push (skip once: git push --no-verify)
+
+${B}Windows VM${N} (for testing Windows builds; needs KVM)
+  localci windows setup         create the VM (downloads Windows, ~20-40 min once)
+  localci windows start|stop    start or stop it (localci run starts it when needed)
+  localci windows status        show its state
+  localci windows ssh [cmd]     open a shell (or run a command) in it
+  localci windows view          open its screen in the browser
+  localci windows destroy       delete the VM and its disk
+
+${B}Other${N}
+  localci doctor                check that everything is set up
+  localci clean                 delete the shared download cache (npm, pip, cargo, ...)
+  localci update                update localci
+EOF
+}
+
+# ------------------------------------------------------------------------------------------ init
+cmd_init() {
+  local template=${1:-}
+  local root; root=$(repo_root)
+  [ -e "$root/.localci" ] && die ".localci/ already exists in $root"
+  if [ -z "$template" ]; then
+    if [ -f "$root/package.json" ]; then template=node; else template=generic; fi
+  fi
+  [ -d "$HOME_DIR/templates/$template" ] || die "unknown template '$template' (node, generic)"
+  cp -r "$HOME_DIR/templates/$template" "$root/.localci"
+  ensure_gitignore "$root"
+  info "created $root/.localci (template: $template)"
+  say "Edit the stages, then run: localci run"
+}
+
+ensure_gitignore() {
+  local gi=$1/.gitignore
+  grep -qxF '.localci/runs/' "$gi" 2>/dev/null || printf '.localci/runs/\n' >>"$gi"
+}
+
+# ------------------------------------------------------------------------------------------ list
+stages_of() { # prints stage file names, sorted
+  local dir=$1
+  find "$dir" -maxdepth 1 -type f \( -name '[0-9]*-*.sh' -o -name '[0-9]*-*.ps1' \) -printf '%f\n' | sort
+}
+stage_group() { echo "${1%%-*}"; }
+stage_name() { local n=${1#*-}; echo "${n%.*}"; }
+stage_runner() {
+  case $1 in *.ps1) echo windows ;; *) local r; r=$(header "$2" runner); echo "${r:-container}" ;; esac
+}
+
+cmd_list() {
+  local root; root=$(repo_root)
+  [ -d "$root/.localci" ] || die "no .localci/ here; run: localci init"
+  local f
+  printf '%-6s %-26s %-10s %s\n' GROUP STAGE RUNNER IMAGE
+  while read -r f; do
+    local p=$root/.localci/$f runner image
+    runner=$(stage_runner "$f" "$p")
+    image=$(header "$p" image)
+    [ -n "$(header "$p" containerfile)" ] && image="(built from $(header "$p" containerfile))"
+    [ "$runner" = container ] && [ -z "$image" ] && image=$DEFAULT_IMAGE
+    [ "$runner" != container ] && image=-
+    printf '%-6s %-26s %-10s %s\n' "$(stage_group "$f")" "$(stage_name "$f")" "$runner" "$image"
+  done < <(stages_of "$root/.localci")
+}
+
+# ------------------------------------------------------------------------------------------- run
+snapshot() { # copy the working tree (tracked + untracked, not ignored) to $2
+  local root=$1 dest=$2
+  mkdir -p "$dest"
+  (cd "$root" && git ls-files -z -co --exclude-standard --deduplicate |
+    while IFS= read -r -d '' f; do [ -e "$f" ] || [ -L "$f" ] && printf '%s\0' "$f"; done |
+    tar --null -T - -cf - 2>/dev/null) | tar -xf - -C "$dest"
+}
+
+image_for() { # image_for <root> <stage path> -> image name (builds a Containerfile when needed)
+  local root=$1 p=$2 cf img
+  cf=$(header "$p" containerfile)
+  if [ -n "$cf" ]; then
+    [ -f "$root/.localci/$cf" ] || { echo "containerfile not found: .localci/$cf" >&2; return 1; }
+    local slug sum
+    slug=$(basename "$root" | tr -c 'a-zA-Z0-9\n' '-' | tr 'A-Z' 'a-z')
+    sum=$(sha256sum "$root/.localci/$cf" | cut -c1-12)
+    img=localhost/localci-$slug-${cf%%.*}:$sum
+    if ! podman image exists "$img"; then
+      podman build -q -t "$img" -f "$root/.localci/$cf" "$root/.localci" >&2 || return 1
+    fi
+  else
+    img=$(header "$p" image)
+    img=${img:-$DEFAULT_IMAGE}
+  fi
+  echo "$img"
+}
+
+run_container_stage() { # <root> <run dir> <file> <work> <log>
+  local root=$1 run=$2 f=$3 work=$4 log=$5 p=$1/.localci/$3 img dev=() d
+  img=$(image_for "$root" "$p" 2>>"$log") || { echo "could not prepare the image" >>"$log"; return 1; }
+  for d in $(header "$p" devices); do dev+=(--device "$d"); done
+  podman volume exists "$CACHE_VOLUME" || podman volume create "$CACHE_VOLUME" >/dev/null
+  podman run --rm --init --name "localci-$(basename "$run")-$(stage_name "$f")" \
+    "${dev[@]}" --security-opt label=disable \
+    -v "$work:/work" -v "$run/artifacts:/artifacts" -v "$CACHE_VOLUME:/cache" -w /work \
+    -e CI=true -e LOCALCI=1 -e LOCALCI_STAGE="$(stage_name "$f")" -e LOCALCI_ARTIFACTS=/artifacts \
+    -e LOCALCI_COMMIT="$LOCALCI_COMMIT" -e LOCALCI_BRANCH="$LOCALCI_BRANCH" \
+    -e XDG_CACHE_HOME=/cache -e npm_config_cache=/cache/npm -e YARN_CACHE_FOLDER=/cache/yarn \
+    -e PIP_CACHE_DIR=/cache/pip -e CARGO_HOME=/cache/cargo -e GOMODCACHE=/cache/go/mod -e GOCACHE=/cache/go/build \
+    -e GRADLE_USER_HOME=/cache/gradle -e ELECTRON_CACHE=/cache/electron -e ELECTRON_BUILDER_CACHE=/cache/electron-builder \
+    "$img" sh -c 'if command -v bash >/dev/null; then exec bash -eo pipefail "$0"; else exec sh -e "$0"; fi' "/work/.localci/$f" \
+    >>"$log" 2>&1
+}
+
+run_host_stage() { # <root> <run dir> <file> <work> <log>
+  local run=$2 f=$3 work=$4 log=$5
+  (cd "$work" && CI=true LOCALCI=1 LOCALCI_STAGE="$(stage_name "$f")" LOCALCI_ARTIFACTS="$run/artifacts" \
+    bash -eo pipefail "$work/.localci/$f") >>"$log" 2>&1
+}
+
+run_windows_stage() { # <root> <run dir> <file> <work> <log>
+  local run=$2 f=$3 work=$4 log=$5 id; id=$(basename "$run")-$(stage_name "$f")
+  local dir="C:/localci/runs/$id"
+  {
+    echo "copying the work tree to the Windows VM ($dir)"
+    win_ssh "if exist C:\\localci\\runs rmdir /s /q C:\\localci\\runs & mkdir C:\\localci\\runs\\$id\\work C:\\localci\\runs\\$id\\artifacts" &&
+      tar -C "$work" --exclude=./node_modules --exclude=./.git -cf - . | win_ssh "tar -xf - -C $dir/work" &&
+      { [ -z "$(ls -A "$run/artifacts")" ] || tar -C "$run/artifacts" -cf - . | win_ssh "tar -xf - -C $dir/artifacts"; } &&
+      win_ssh "cd /d $dir\\work && set CI=true&& set LOCALCI=1&& set LOCALCI_STAGE=$(stage_name "$f")&& set LOCALCI_ARTIFACTS=$dir\\artifacts&& powershell -NoProfile -ExecutionPolicy Bypass -Command \"\$ErrorActionPreference='Stop'; \$PSNativeCommandUseErrorActionPreference=\$true; & '.\\.localci\\$f'; if (\$LASTEXITCODE) { exit \$LASTEXITCODE }\""
+    local rc=$?
+    echo "copying artifacts back"
+    win_ssh "tar -cf - -C $dir/artifacts ." | tar -xf - -C "$run/artifacts" 2>/dev/null || true
+    return $rc
+  } >>"$log" 2>&1
+}
+
+cmd_run() {
+  local verbose=0 keep=0 require_windows=${LOCALCI_REQUIRE_WINDOWS:-0} filters=()
+  while (($#)); do
+    case $1 in
+      -v | --verbose) verbose=1 ;;
+      -k | --keep-going) keep=1 ;;
+      --require-windows) require_windows=1 ;;
+      -h | --help) usage; return 0 ;;
+      -*) die "unknown option $1" ;;
+      *) filters+=("$1") ;;
+    esac
+    shift
+  done
+  need podman
+  local root; root=$(repo_root)
+  [ -d "$root/.localci" ] || die "no .localci/ in $root; run: localci init"
+  ensure_gitignore "$root"
+
+  local all=() f
+  while read -r f; do
+    if ((${#filters[@]})); then
+      local w hit=0
+      for w in "${filters[@]}"; do [[ $(stage_name "$f") == *"$w"* ]] && hit=1; done
+      ((hit)) || continue
+    fi
+    all+=("$f")
+  done < <(stages_of "$root/.localci")
+  ((${#all[@]})) || die "no stages to run in .localci/"
+
+  export LOCALCI_COMMIT LOCALCI_BRANCH
+  LOCALCI_COMMIT=$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo none)
+  LOCALCI_BRANCH=$(git -C "$root" rev-parse --abbrev-ref HEAD 2>/dev/null || echo none)
+  local id; id=$(date +%Y%m%d-%H%M%S)
+  local runs=$root/.localci/runs run=$root/.localci/runs/$id
+  mkdir -p "$run/logs" "$run/artifacts"
+  ln -sfn "$id" "$runs/latest"
+  local tmp; tmp=$(mktemp -d "${TMPDIR:-/tmp}/localci-XXXXXX")
+  trap "rm -rf '$tmp'" EXIT
+  local dirty=''
+  [ -n "$(git -C "$root" status --porcelain 2>/dev/null)" ] && dirty=" + uncommitted changes"
+  info "localci run $id: ${B}$(basename "$root")${N} @ $LOCALCI_BRANCH $LOCALCI_COMMIT$dirty"
+  snapshot "$root" "$tmp/src"
+
+  # Windows stages: the VM must be set up; it is started for the run and stopped after if it was off.
+  local wants_windows=0 win_started=0 win_ok=0
+  for f in "${all[@]}"; do [[ $f == *.ps1 ]] && wants_windows=1; done
+  if ((wants_windows)); then
+    if win_exists; then
+      if ! win_running; then info "starting the Windows VM"; win_start_quiet && win_started=1; fi
+      win_wait_ssh 300 && win_ok=1 || warn "the Windows VM did not answer over SSH"
+    elif ((require_windows)); then
+      die "this pipeline has Windows stages but there is no Windows VM; run: localci windows setup"
+    fi
+  fi
+
+  local started=$SECONDS failed=0 groups=() g
+  for f in "${all[@]}"; do g=$(stage_group "$f"); [[ " ${groups[*]} " == *" $g "* ]] || groups+=("$g"); done
+  declare -A status took
+  for g in "${groups[@]}"; do
+    local members=()
+    for f in "${all[@]}"; do [ "$(stage_group "$f")" = "$g" ] && members+=("$f"); done
+    if ((failed && !keep)); then
+      for f in "${members[@]}"; do status[$f]=skipped; done
+      continue
+    fi
+    local pids=() names=()
+    for f in "${members[@]}"; do names+=("$(stage_name "$f")"); done
+    info "group $g: ${names[*]}"
+    for f in "${members[@]}"; do
+      local runner; runner=$(stage_runner "$f" "$root/.localci/$f")
+      local log=$run/logs/$(stage_name "$f").log work=$tmp/$(stage_name "$f")
+      if [ "$runner" = windows ] && ((!win_ok)); then
+        if ((require_windows)); then status[$f]=failed; failed=1; echo "no Windows VM" >"$log"; else status[$f]=skipped-windows; fi
+        continue
+      fi
+      cp -a --reflink=auto "$tmp/src" "$work"
+      : >"$log"
+      local limit; limit=$(to_seconds "$(header "$root/.localci/$f" timeout)")
+      limit=${limit:-3600}
+      (
+        start=$SECONDS
+        if ((verbose)); then tail -n +1 -f "$log" --pid=$BASHPID 2>/dev/null | sed "s/^/${D}[$(stage_name "$f")]${N} /" & fi
+        case $runner in
+          container) timeout --foreground -k 10 "$limit" bash -c "$(declare -f header image_for stage_name run_container_stage); CACHE_VOLUME=$CACHE_VOLUME DEFAULT_IMAGE=$DEFAULT_IMAGE run_container_stage \"\$@\"" _ "$root" "$run" "$f" "$work" "$log" ;;
+          host) timeout --foreground -k 10 "$limit" bash -c "$(declare -f stage_name run_host_stage); run_host_stage \"\$@\"" _ "$root" "$run" "$f" "$work" "$log" ;;
+          windows) run_windows_stage "$root" "$run" "$f" "$work" "$log" ;;
+          *) echo "unknown runner '$runner'" >>"$log"; false ;;
+        esac
+        rc=$?
+        ((rc == 124)) && echo "localci: stage timed out after $(fmt_time "$limit")" >>"$log"
+        echo $((SECONDS - start)) >"$tmp/$(stage_name "$f").time"
+        exit $rc
+      ) &
+      pids+=("$!:$f")
+      ((verbose)) && wait "$!"
+    done
+    local pf
+    for pf in "${pids[@]}"; do
+      f=${pf#*:}
+      if wait "${pf%%:*}"; then status[$f]=passed; else status[$f]=failed; failed=1; fi
+      took[$f]=$(cat "$tmp/$(stage_name "$f").time" 2>/dev/null || echo 0)
+      if [ "${status[$f]}" = passed ]; then
+        say "  ${G}✔${N} $(stage_name "$f") ${D}$(fmt_time "${took[$f]}")${N}"
+      else
+        say "  ${R}✖ $(stage_name "$f")${N} ${D}$(fmt_time "${took[$f]}") · log: ${run#"$root"/}/logs/$(stage_name "$f").log${N}"
+        ((verbose)) || tail -n 30 "$run/logs/$(stage_name "$f").log" | sed "s/^/    ${D}│${N} /"
+      fi
+    done
+  done
+  ((win_started)) && [ "${LOCALCI_WINDOWS_KEEP:-0}" != 1 ] && { info "stopping the Windows VM"; win_stop_quiet; }
+
+  say ""
+  for f in "${all[@]}"; do
+    case ${status[$f]:-skipped} in
+      passed) ;;
+      failed) ;;
+      skipped-windows) say "  ${Y}-${N} $(stage_name "$f") ${D}skipped: no Windows VM (localci windows setup)${N}" ;;
+      skipped) say "  ${Y}-${N} $(stage_name "$f") ${D}skipped after a failure${N}" ;;
+    esac
+  done
+  local total; total=$(fmt_time $((SECONDS - started)))
+  # keep the 10 latest runs
+  (cd "$runs" && ls -1d 2*/ 2>/dev/null | head -n -10 | xargs -r rm -rf)
+  if ((failed)); then
+    say "${R}${B}CI failed${N} in $total · logs and artifacts: ${run#"$root"/}"
+    command -v notify-send >/dev/null && notify-send -a localci "CI failed: $(basename "$root")" "$total" 2>/dev/null
+    return 1
+  fi
+  say "${G}${B}CI passed${N} in $total · artifacts: ${run#"$root"/}/artifacts"
+  command -v notify-send >/dev/null && notify-send -a localci "CI passed: $(basename "$root")" "$total" 2>/dev/null
+  return 0
+}
+
+cmd_logs() {
+  local root; root=$(repo_root)
+  local dir=$root/.localci/runs/latest/logs
+  [ -d "$dir" ] || die "no runs yet"
+  if [ -n "${1:-}" ]; then
+    local f; f=$(ls "$dir" | grep -F -- "$1" | head -1)
+    [ -n "$f" ] || die "no log matching '$1' (have: $(ls "$dir" | sed 's/\.log$//' | tr '\n' ' '))"
+    ${PAGER:-less -R} "$dir/$f"
+  else
+    for f in "$dir"/*.log; do printf '%s== %s ==%s\n' "$B" "$(basename "$f" .log)" "$N"; tail -n 20 "$f"; done
+  fi
+}
+
+# ------------------------------------------------------------------------------------------ hook
+cmd_hook() {
+  local root; root=$(repo_root)
+  local hook; hook=$(git -C "$root" rev-parse --git-path hooks/pre-push)
+  [[ $hook = /* ]] || hook=$root/$hook
+  case ${1:-} in
+    install)
+      if [ -e "$hook" ] && ! grep -q 'localci' "$hook"; then die "$hook already exists and is not localci's; merge it by hand"; fi
+      mkdir -p "$(dirname "$hook")"
+      cat >"$hook" <<'EOF'
+#!/bin/sh
+# localci: run the CI before pushing. Skip once with: git push --no-verify
+[ "${LOCALCI_SKIP:-0}" = 1 ] && exit 0
+command -v localci >/dev/null 2>&1 || { echo "localci not installed; skipping CI" >&2; exit 0; }
+exec localci run </dev/null
+EOF
+      chmod +x "$hook"
+      info "pre-push hook installed: every git push runs the CI first (skip once: git push --no-verify)"
+      ;;
+    remove)
+      [ -e "$hook" ] && grep -q localci "$hook" && rm -f "$hook" && info "pre-push hook removed" || say "no localci hook"
+      ;;
+    *) die "usage: localci hook install|remove" ;;
+  esac
+}
+
+# --------------------------------------------------------------------------------------- windows
+WIN_KEY=$WIN_DIR/id_ed25519
+win_exists() { podman container exists "$WIN_NAME" 2>/dev/null; }
+win_running() { [ "$(podman inspect -f '{{.State.Running}}' "$WIN_NAME" 2>/dev/null)" = true ]; }
+win_ssh() {
+  ssh -i "$WIN_KEY" -p "$WIN_SSH_PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+    -o ConnectTimeout=10 -o ServerAliveInterval=30 localci@127.0.0.1 "$@"
+}
+win_wait_ssh() {
+  local until=$((SECONDS + ${1:-300}))
+  while ((SECONDS < until)); do
+    win_ssh "if exist C:\\localci\\ready.txt (exit 0) else (exit 3)" </dev/null >/dev/null 2>&1 && return 0
+    sleep 5
+  done
+  return 1
+}
+win_start_quiet() { podman start "$WIN_NAME" >/dev/null; }
+win_stop_quiet() { podman stop -t 120 "$WIN_NAME" >/dev/null 2>&1; }
+
+cmd_windows() {
+  need podman
+  case ${1:-status} in
+    setup) shift; win_setup "$@" ;;
+    start) win_exists || die "no Windows VM; run: localci windows setup"; win_start_quiet; info "waiting for Windows to boot"; win_wait_ssh 600 && info "Windows VM is ready" || die "it did not answer over SSH (see: localci windows view)" ;;
+    stop) win_stop_quiet; info "Windows VM stopped" ;;
+    status)
+      if ! win_exists; then say "no Windows VM (localci windows setup)"
+      elif ! win_running; then say "Windows VM: stopped"
+      elif win_ssh "exit 0" </dev/null >/dev/null 2>&1 && win_ssh "if exist C:\\localci\\ready.txt (exit 0) else (exit 3)" </dev/null >/dev/null 2>&1; then say "Windows VM: ${G}ready${N} (ssh port $WIN_SSH_PORT, screen http://127.0.0.1:$WIN_VIEW_PORT)"
+      else say "Windows VM: running, not ready yet (installing or booting; watch it: localci windows view)"; fi
+      ;;
+    ssh) shift; win_ssh "$@" ;;
+    view) xdg-open "http://127.0.0.1:$WIN_VIEW_PORT" >/dev/null 2>&1 & say "http://127.0.0.1:$WIN_VIEW_PORT" ;;
+    destroy)
+      read -r -p "Delete the Windows VM and its disk ($WIN_DIR/storage)? [y/N] " a
+      [[ $a == [yY]* ]] || exit 0
+      podman rm -f "$WIN_NAME" >/dev/null 2>&1
+      podman unshare rm -rf "$WIN_DIR/storage"
+      info "deleted"
+      ;;
+    *) die "usage: localci windows setup|start|stop|status|ssh|view|destroy" ;;
+  esac
+}
+
+win_setup() {
+  local version=11 ram=6G cores=4 disk=64G
+  while (($#)); do
+    case $1 in
+      --version) version=$2; shift ;;
+      --ram) ram=$2; shift ;;
+      --cpus) cores=$2; shift ;;
+      --disk) disk=$2; shift ;;
+      *) die "usage: localci windows setup [--version 11|10|2025|...] [--ram 6G] [--cpus 4] [--disk 64G]" ;;
+    esac
+    shift
+  done
+  [ -e /dev/kvm ] || die "/dev/kvm is missing: enable virtualization (VT-x/AMD-V) in the BIOS"
+  [ -r /dev/kvm ] && [ -w /dev/kvm ] || die "no access to /dev/kvm: run 'sudo usermod -aG kvm $USER', then log out and back in"
+  win_exists && die "the Windows VM already exists (localci windows status)"
+  need ssh
+  mkdir -p "$WIN_DIR/storage" "$WIN_DIR/oem"
+  [ -f "$WIN_KEY" ] || ssh-keygen -q -t ed25519 -N '' -C localci-windows -f "$WIN_KEY"
+  cp "$HOME_DIR/windows/oem/"* "$WIN_DIR/oem/"
+  cp "$WIN_KEY.pub" "$WIN_DIR/oem/localci.pub"
+  info "creating the Windows $version VM ($cores CPUs, $ram RAM, $disk disk)"
+  podman run -d --name "$WIN_NAME" \
+    --device /dev/kvm --device /dev/net/tun --cap-add NET_ADMIN --security-opt label=disable \
+    -p "127.0.0.1:$WIN_VIEW_PORT:8006" -p "127.0.0.1:$WIN_SSH_PORT:22" \
+    -e VERSION="$version" -e RAM_SIZE="$ram" -e CPU_CORES="$cores" -e DISK_SIZE="$disk" \
+    -e USERNAME=localci -e PASSWORD=localci \
+    -v "$WIN_DIR/storage:/storage" -v "$WIN_DIR/oem:/oem" \
+    --stop-timeout 120 docker.io/dockurr/windows >/dev/null || die "could not create the VM container"
+  info "Windows is downloading and installing by itself (20-40 minutes the first time)."
+  say "   Watch it: localci windows view   (http://127.0.0.1:$WIN_VIEW_PORT)"
+  say "   It is ready when 'localci windows status' says ready. It then installs OpenSSH, Node.js LTS and Git."
+  info "waiting (Ctrl+C is safe: setup continues in the background)"
+  win_wait_ssh 5400 && info "${G}Windows VM is ready${N}" || warn "not ready after 90 minutes; check: localci windows view"
+}
+
+# ---------------------------------------------------------------------------------------- doctor
+cmd_doctor() {
+  local ok=1
+  check() { if eval "$2" >/dev/null 2>&1; then say "  ${G}✔${N} $1"; else say "  ${R}✖${N} $1 ${D}($3)${N}"; ok=0; fi; }
+  say "${B}localci $VERSION${N} ($HOME_DIR)"
+  check "podman installed" "command -v podman" "run the installer"
+  check "rootless podman works" "podman run --rm docker.io/library/alpine:3 true" "check /etc/subuid and /etc/subgid for $USER"
+  check "git installed" "command -v git" "install git"
+  check "ssh client installed (Windows VM)" "command -v ssh" "install openssh"
+  check "KVM available (Windows VM, optional)" "[ -r /dev/kvm ] && [ -w /dev/kvm ]" "enable virtualization; sudo usermod -aG kvm $USER"
+  say "  Windows VM: $(cmd_windows status 2>&1)"
+  ((ok)) && say "${G}all good${N}" || return 1
+}
+
+cmd_clean() { podman volume rm -f "$CACHE_VOLUME" >/dev/null && info "cache volume deleted"; }
+cmd_update() {
+  [ -d "$HOME_DIR/.git" ] || die "localci was not installed from git; run the installer again"
+  git -C "$HOME_DIR" pull --ff-only && info "updated to $("$SELF" version)"
+}
+
+case ${1:-help} in
+  init) shift; cmd_init "$@" ;;
+  run) shift; cmd_run "$@" ;;
+  list | ls) cmd_list ;;
+  logs) shift; cmd_logs "$@" ;;
+  hook) shift; cmd_hook "$@" ;;
+  windows | win) shift; cmd_windows "$@" ;;
+  doctor) cmd_doctor ;;
+  clean) cmd_clean ;;
+  update) cmd_update ;;
+  version | --version | -V) echo "$VERSION" ;;
+  help | -h | --help) usage ;;
+  *) usage; exit 2 ;;
+esac
