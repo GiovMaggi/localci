@@ -15,6 +15,7 @@
 #   # localci.containerfile: linux.Containerfile   (built from .localci/, cached until it changes)
 #   # localci.devices: /dev/kvm /dev/fuse   (extra devices for the container)
 #   # localci.timeout: 30m                  (default 60m)
+#   # localci.desktop: true                 (run a Windows stage in the logged-in desktop)
 
 set -uo pipefail
 
@@ -177,18 +178,28 @@ run_host_stage() { # <root> <run dir> <file> <work> <log>
     bash -eo pipefail "$work/.localci/$f") >>"$log" 2>&1
 }
 
-run_windows_stage() { # <root> <run dir> <file> <work> <log>
-  local run=$2 f=$3 work=$4 log=$5 id; id=$(basename "$run")-$(stage_name "$f")
-  local dir="C:/localci/runs/$id"
+run_windows_stage() { # <root> <run dir> <file> <work> <log> <timeout>
+  local run=$2 f=$3 work=$4 log=$5 limit=$6 id
+  id=$(basename "$run")-$(stage_name "$f")
+  local dir="C:/localci/runs/$id" command desktop
+  desktop=$(header "$work/.localci/$f" desktop)
+  command="powershell -NoProfile -ExecutionPolicy Bypass -Command \"\$ErrorActionPreference='Stop'; & '.\\.localci\\$f'; if (\$LASTEXITCODE) { exit \$LASTEXITCODE }\""
+  if [ "$desktop" = true ]; then
+    command="powershell -NoProfile -ExecutionPolicy Bypass -File $dir/run-desktop.ps1 -Stage .\\.localci\\$f -TimeoutSeconds $limit"
+  fi
   {
     echo "copying the work tree to the Windows VM ($dir)"
-    win_ssh "if exist C:\\localci\\runs rmdir /s /q C:\\localci\\runs & mkdir C:\\localci\\runs\\$id\\work C:\\localci\\runs\\$id\\artifacts" &&
+    win_ssh "mkdir C:\\localci\\runs\\$id\\work C:\\localci\\runs\\$id\\artifacts" &&
       tar -C "$work" --exclude=./node_modules --exclude=./.git -cf - . | win_ssh "tar -xf - -C $dir/work" &&
       { [ -z "$(ls -A "$run/artifacts")" ] || tar -C "$run/artifacts" -cf - . | win_ssh "tar -xf - -C $dir/artifacts"; } &&
-      win_ssh "cd /d $dir\\work && set CI=true&& set LOCALCI=1&& set LOCALCI_STAGE=$(stage_name "$f")&& set LOCALCI_ARTIFACTS=$dir\\artifacts&& powershell -NoProfile -ExecutionPolicy Bypass -Command \"\$ErrorActionPreference='Stop'; \$PSNativeCommandUseErrorActionPreference=\$true; & '.\\.localci\\$f'; if (\$LASTEXITCODE) { exit \$LASTEXITCODE }\""
+      { [ "$desktop" != true ] || tar -C "$HOME_DIR/windows" -cf - run-desktop.ps1 | win_ssh "tar -xf - -C $dir"; } &&
+      win_ssh "cd /d $dir\\work && set CI=true&& set LOCALCI=1&& set LOCALCI_STAGE=$(stage_name "$f")&& set LOCALCI_ARTIFACTS=$dir\\artifacts&& set LOCALCI_COMMIT=$LOCALCI_COMMIT&& set LOCALCI_BRANCH=$LOCALCI_BRANCH&& $command"
     local rc=$?
     echo "copying artifacts back"
-    win_ssh "tar -cf - -C $dir/artifacts ." | tar -xf - -C "$run/artifacts" 2>/dev/null || true
+    win_ssh "tar -cf - -C $dir/artifacts ." | tar -xmf - -C "$run/artifacts" || { ((rc)) || rc=1; }
+    if ((rc == 0)); then
+      win_ssh "rmdir /s /q C:\\localci\\runs\\$id" || warn "could not clean up $dir in the Windows VM"
+    fi
     return $rc
   } >>"$log" 2>&1
 }
@@ -225,12 +236,13 @@ cmd_run() {
   export LOCALCI_COMMIT LOCALCI_BRANCH
   LOCALCI_COMMIT=$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo none)
   LOCALCI_BRANCH=$(git -C "$root" rev-parse --abbrev-ref HEAD 2>/dev/null || echo none)
-  local id; id=$(date +%Y%m%d-%H%M%S)
+  local tmp; tmp=$(mktemp -d "${TMPDIR:-/tmp}/localci-XXXXXX") || die "could not create the stage workspace"
+  trap 'rm -rf -- "$LOCALCI_TMP_DIR"' EXIT
+  LOCALCI_TMP_DIR=$tmp
+  local id; id=$(date +%Y%m%d-%H%M%S)-${tmp##*-}
   local runs=$root/.localci/runs run=$root/.localci/runs/$id
   mkdir -p "$run/logs" "$run/artifacts"
   ln -sfn "$id" "$runs/latest"
-  local tmp; tmp=$(mktemp -d "${TMPDIR:-/tmp}/localci-XXXXXX")
-  trap "rm -rf '$tmp'" EXIT
   local dirty=''
   [ -n "$(git -C "$root" status --porcelain 2>/dev/null)" ] && dirty=" + uncommitted changes"
   info "localci run $id: ${B}$(basename "$root")${N} @ $LOCALCI_BRANCH $LOCALCI_COMMIT$dirty"
@@ -278,7 +290,7 @@ cmd_run() {
         case $runner in
           container) timeout --foreground -k 10 "$limit" bash -c "$(declare -f header image_for stage_name run_container_stage); CACHE_VOLUME=$CACHE_VOLUME DEFAULT_IMAGE=$DEFAULT_IMAGE run_container_stage \"\$@\"" _ "$root" "$run" "$f" "$work" "$log" ;;
           host) timeout --foreground -k 10 "$limit" bash -c "$(declare -f stage_name run_host_stage); run_host_stage \"\$@\"" _ "$root" "$run" "$f" "$work" "$log" ;;
-          windows) run_windows_stage "$root" "$run" "$f" "$work" "$log" ;;
+          windows) run_windows_stage "$root" "$run" "$f" "$work" "$log" "$limit" ;;
           *) echo "unknown runner '$runner'" >>"$log"; false ;;
         esac
         rc=$?
@@ -373,10 +385,13 @@ win_ssh() {
   ssh -i "$WIN_KEY" -p "$WIN_SSH_PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
     -o ConnectTimeout=10 -o ServerAliveInterval=30 localci@127.0.0.1 "$@"
 }
+win_ready() {
+  win_ssh "if not exist C:\\localci\\ready.txt exit /b 3 & where node.exe && where npm.cmd && where git.exe" </dev/null >/dev/null 2>&1
+}
 win_wait_ssh() {
   local until=$((SECONDS + ${1:-300}))
   while ((SECONDS < until)); do
-    win_ssh "if exist C:\\localci\\ready.txt (exit 0) else (exit 3)" </dev/null >/dev/null 2>&1 && return 0
+    win_ready && return 0
     sleep 5
   done
   return 1
@@ -393,11 +408,11 @@ cmd_windows() {
     status)
       if ! win_exists; then say "no Windows VM (localci windows setup)"
       elif ! win_running; then say "Windows VM: stopped"
-      elif win_ssh "exit 0" </dev/null >/dev/null 2>&1 && win_ssh "if exist C:\\localci\\ready.txt (exit 0) else (exit 3)" </dev/null >/dev/null 2>&1; then say "Windows VM: ${G}ready${N} (ssh port $WIN_SSH_PORT, screen http://127.0.0.1:$WIN_VIEW_PORT)"
+      elif win_ready; then say "Windows VM: ${G}ready${N} (ssh port $WIN_SSH_PORT, screen http://127.0.0.1:$WIN_VIEW_PORT)"
       else say "Windows VM: running, not ready yet (installing or booting; watch it: localci windows view)"; fi
       ;;
     ssh) shift; win_ssh "$@" ;;
-    view) xdg-open "http://127.0.0.1:$WIN_VIEW_PORT" >/dev/null 2>&1 & say "http://127.0.0.1:$WIN_VIEW_PORT" ;;
+    view) setsid -f xdg-open "http://127.0.0.1:$WIN_VIEW_PORT" >/dev/null 2>&1 </dev/null; say "http://127.0.0.1:$WIN_VIEW_PORT" ;;
     destroy)
       read -r -p "Delete the Windows VM and its disk ($WIN_DIR/storage)? [y/N] " a
       [[ $a == [yY]* ]] || exit 0
@@ -439,9 +454,9 @@ win_setup() {
     --stop-timeout 120 docker.io/dockurr/windows >/dev/null || die "could not create the VM container"
   info "Windows is downloading and installing by itself (20-40 minutes the first time)."
   say "   Watch it: localci windows view   (http://127.0.0.1:$WIN_VIEW_PORT)"
-  say "   It is ready when 'localci windows status' says ready. It then installs OpenSSH, Node.js LTS and Git."
+  say "   'localci windows status' reports ready after OpenSSH, Node.js LTS and Git are installed."
   info "waiting (Ctrl+C is safe: setup continues in the background)"
-  win_wait_ssh 5400 && info "${G}Windows VM is ready${N}" || warn "not ready after 90 minutes; check: localci windows view"
+  win_wait_ssh 5400 && info "${G}Windows VM is ready${N}" || die "not ready after 90 minutes; check: localci windows view"
 }
 
 # ---------------------------------------------------------------------------------------- doctor

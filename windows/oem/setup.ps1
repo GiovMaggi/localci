@@ -5,7 +5,12 @@ $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 New-Item -ItemType Directory -Force C:\localci | Out-Null
-function Log($m) { "$(Get-Date -Format s) $m" | Tee-Object -Append C:\localci\setup.log }
+Remove-Item C:\localci\ready.txt -ErrorAction SilentlyContinue
+function Log($m) {
+  $line = "$(Get-Date -Format s) $m"
+  Add-Content C:\localci\setup.log $line
+  Write-Host $line
+}
 function Download($url, $file) {
   for ($i = 0; $i -lt 5; $i++) {
     try { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $file; return $true } catch { Log "download failed ($url): $_"; Start-Sleep 10 }
@@ -48,7 +53,9 @@ New-NetFirewallRule -Name localci-ssh -DisplayName 'localci SSH' -Protocol TCP -
 # Node.js LTS
 Log 'installing Node.js LTS'
 try {
-  $lts = (Invoke-RestMethod -UseBasicParsing https://nodejs.org/dist/index.json | Where-Object { $_.lts } | Select-Object -First 1).version
+  # Windows PowerShell passes a JSON array down the pipeline as one object: store it first.
+  $releases = Invoke-RestMethod -UseBasicParsing https://nodejs.org/dist/index.json
+  $lts = ($releases | Where-Object { $_.lts } | Select-Object -First 1).version
   if (Download "https://nodejs.org/dist/$lts/node-$lts-x64.msi" C:\localci\node.msi) { Start-Process msiexec -Wait -ArgumentList '/i', 'C:\localci\node.msi', '/qn' }
 } catch { Log "Node.js failed: $_" }
 
@@ -60,4 +67,20 @@ try {
 } catch { Log "Git failed: $_" }
 
 Remove-Item C:\localci\*.msi, C:\localci\git.exe -ErrorAction SilentlyContinue
-if (Get-Service sshd -ErrorAction SilentlyContinue) { 'ready' | Set-Content C:\localci\ready.txt; Log 'ready' } else { Log 'OpenSSH Server is missing: not ready' }
+
+# Validate the installed tools with the updated machine PATH.
+$env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+foreach ($tool in 'node.exe', 'npm.cmd', 'git.exe') {
+  if (!(Get-Command $tool -ErrorAction SilentlyContinue)) {
+    Log "$tool is missing from PATH"
+    exit 1
+  }
+}
+try {
+  Restart-Service sshd -ErrorAction Stop
+  'ready' | Set-Content C:\localci\ready.txt -ErrorAction Stop
+  Log 'ready'
+} catch {
+  Log "OpenSSH readiness check failed: $_"
+  exit 1
+}

@@ -46,6 +46,7 @@ run. That folder is added to `.gitignore`, and only the last 10 runs are kept.
 | `localci run [word...]` | run the pipeline, or only the stages whose name contains a word |
 | `localci run -v` | stream every stage's output (stages then run one at a time) |
 | `localci run -k` | keep going after a failed group |
+| `localci run --require-windows` | require the Windows VM when the pipeline has Windows stages |
 | `localci list` | show the stages, their runner and image |
 | `localci logs [stage]` | the latest run's logs |
 | `localci doctor` | check the setup |
@@ -77,14 +78,15 @@ You configure a stage with comments at the top of its script:
 
 ```sh
 #!/bin/bash
-# localci.image: docker.io/library/node:22-bookworm      # any image (default: debian:bookworm)
-# localci.containerfile: linux.Containerfile            # or build one from .localci/ (cached until it changes)
-# localci.runner: host                                   # run on the host instead (e.g. to start other containers)
-# localci.devices: /dev/kvm /dev/fuse                    # extra devices
-# localci.timeout: 30m                                   # default 60m
+# localci.image: docker.io/library/node:22-bookworm
+# localci.timeout: 30m
 npm ci
 npm test
 ```
+
+Use `# localci.containerfile: linux.Containerfile` to build a custom image from `.localci/`.
+Use `# localci.runner: host` for a stage that runs directly on the host and
+`# localci.devices: /dev/kvm /dev/fuse` to give a container access to specific devices.
 
 Tool caches are shared between runs and projects through one Podman volume. That's why the second
 run is much faster than the first.
@@ -105,6 +107,9 @@ After setup, `localci run` boots the VM when a pipeline has `.ps1` stages, copie
 artifacts into the VM, runs the stage in PowerShell, copies the artifacts back, and shuts the VM
 down again. Set `LOCALCI_WINDOWS_KEEP=1` to leave it running.
 
+For stages that test screenshots, installers, or graphical apps, add
+`# localci.desktop: true` to run PowerShell in the VM's logged-in desktop session.
+
 Without a VM, `.ps1` stages are skipped with a note. `--require-windows` (or
 `LOCALCI_REQUIRE_WINDOWS=1`) makes a missing VM fail the run instead.
 
@@ -116,13 +121,14 @@ own software, and follow Microsoft's license terms for Windows.
 
 ## Telling an AI coding agent to use it
 
-Paste this to your agent (Claude Code, Codex, etc.) in a project:
+Paste this into your coding assistant in a project.
 
 > This project uses **localci** for CI instead of GitHub Actions (it's installed: `localci --help`,
 > docs: https://github.com/GiovMaggi/localci). Set up `.localci/` for this project: one stage script
 > per CI job, `NN-name.sh` for Linux containers (pick the image with `# localci.image:` or a
 > `.localci/*.Containerfile` with `# localci.containerfile:`, `# localci.runner: host` for stages
-> that start containers themselves) and `NN-name.ps1` for Windows (runs in the localci Windows VM).
+> that start containers themselves) and `NN-name.ps1` for Windows. Add `# localci.desktop: true`
+> for stages that need the Windows desktop.
 > Same NN runs in parallel. Pass build outputs between stages through `$LOCALCI_ARTIFACTS`. Cover
 > what a real CI would: install, lint, tests, builds/packages for every platform we ship, and
 > smoke-testing the built app where possible. If a `.github/workflows` CI exists, port every job to
