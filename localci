@@ -97,7 +97,10 @@ cmd_init() {
 
 ensure_gitignore() {
   local gi=$1/.gitignore
-  grep -qxF '.localci/runs/' "$gi" 2>/dev/null || printf '.localci/runs/\n' >>"$gi"
+  if ! grep -qxF '.localci/runs/' "$gi" 2>/dev/null; then
+    if [ -s "$gi" ] && [ -n "$(tail -c 1 "$gi")" ]; then printf '\n' >>"$gi"; fi
+    printf '.localci/runs/\n' >>"$gi"
+  fi
 }
 
 # ------------------------------------------------------------------------------------------ list
@@ -235,7 +238,7 @@ cmd_run() {
 
   export LOCALCI_COMMIT LOCALCI_BRANCH
   LOCALCI_COMMIT=$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo none)
-  LOCALCI_BRANCH=$(git -C "$root" rev-parse --abbrev-ref HEAD 2>/dev/null || echo none)
+  LOCALCI_BRANCH=$(git -C "$root" symbolic-ref --quiet --short HEAD || echo HEAD)
   local tmp; tmp=$(mktemp -d "${TMPDIR:-/tmp}/localci-XXXXXX") || die "could not create the stage workspace"
   trap 'rm -rf -- "$LOCALCI_TMP_DIR"' EXIT
   LOCALCI_TMP_DIR=$tmp
